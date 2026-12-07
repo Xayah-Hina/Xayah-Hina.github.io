@@ -1,5 +1,16 @@
 export default [
   {
+    "id": "20261207-094132-d9de",
+    "publishedAt": "2026-12-07T09:41:32+08:00",
+    "content": "可选停止定理（Optional Stopping Theorem，OST）也许比我想的程度更加深刻。",
+    "images": [
+      {
+        "src": "https://media.xayah.me/journals/2026/20261207-094132-d9de-aa0c8f281810dcacd68af6f3.png",
+        "alt": ""
+      }
+    ]
+  },
+  {
     "id": "20261205-114544-fc2c",
     "publishedAt": "2026-12-05T11:45:44+08:00",
     "content": "配合AI思路写文档真是学习效率极高的一种方法。\n\n一定程度上也印证了我之前的判断：凡是我没有深刻理解的，一定是我未能掌握的。",
