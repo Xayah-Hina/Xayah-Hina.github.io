@@ -2,8 +2,9 @@ export default [
   {
     "id": "20261211-161258-bae2",
     "publishedAt": "2026-12-11T16:12:58+08:00",
-    "content": "找个时间研究一下University of Tübingen这个组以及Fire-Bust3r。",
-    "images": []
+    "content": "找个时间研究一下University of Tübingen这个组以及Fire-Bust3r。\n\nhttps://github.com/cgtuebingen",
+    "images": [],
+    "updatedAt": "2026-12-11T16:13:39+08:00"
   },
   {
     "id": "20261209-154913-e15a",
