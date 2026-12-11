@@ -1,5 +1,11 @@
 export default [
   {
+    "id": "20261211-161258-bae2",
+    "publishedAt": "2026-12-11T16:12:58+08:00",
+    "content": "找个时间研究一下University of Tübingen这个组以及Fire-Bust3r。",
+    "images": []
+  },
+  {
     "id": "20261209-154913-e15a",
     "publishedAt": "2026-12-09T15:49:13+08:00",
     "content": "冬天。边上跑着训练屋子就暖暖的~",
