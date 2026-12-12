@@ -1,5 +1,11 @@
 export default [
   {
+    "id": "20261212-152013-520f",
+    "publishedAt": "2026-12-12T15:20:13+08:00",
+    "content": "还是感觉对额度的利用规划不对，总是大幅浪费额度。得考虑建立任务队列cache来缓冲这种浪费了。",
+    "images": []
+  },
+  {
     "id": "20261211-161258-bae2",
     "publishedAt": "2026-12-11T16:12:58+08:00",
     "content": "找个时间研究一下University of Tübingen这个组以及Fire-Bust3r。\n\nhttps://github.com/cgtuebingen",
