@@ -59,19 +59,19 @@ async function authoringStatus(env: Env, scope: ApiScope): Promise<Response> {
   });
 }
 
-export function endpointAllowed(scope: ApiScope, pathname: string): boolean {
+function endpointAllowed(scope: ApiScope, pathname: string): boolean {
   if (pathname === "/api/session" || pathname === "/api/authoring/status") return true;
   return scope === "main"
     ? pathname.startsWith("/api/journal/")
     : pathname.startsWith("/api/dictionary/");
 }
 
-export function isPublicDataPath(pathname: string): boolean {
+function isPublicDataPath(pathname: string): boolean {
   return pathname === "/data/journal/catalog"
     || /^\/data\/journal\/year\/\d{4}$/.test(pathname);
 }
 
-export function sessionResponse(url: URL): Response {
+function sessionResponse(url: URL): Response {
   const returnPath = url.searchParams.get("return");
   if (returnPath) {
     const target = new URL(returnPath, url.origin);

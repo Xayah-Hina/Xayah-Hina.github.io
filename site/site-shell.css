@@ -7,11 +7,8 @@
   --subtle: #6b7280;
   --line: #e5e7eb;
   --card: #f9fafb;
-  --card-hover: #ffffff;
   --link: #1d4ed8;
-  --link-soft: #eff6ff;
   --focus: #2563eb;
-  --code: #f3f4f6;
   --shadow: 0 10px 22px rgba(17, 24, 39, 0.09);
   --max-width: 56rem;
   --font-sans: "Geist Variable", "Noto Sans SC Variable", system-ui, sans-serif;
@@ -30,11 +27,8 @@
     --subtle: #858e99;
     --line: #252c35;
     --card: #14191f;
-    --card-hover: #1a2027;
     --link: #86bdf2;
-    --link-soft: #13283b;
     --focus: #78b7ef;
-    --code: #11161c;
     --shadow: 0 12px 26px rgba(0, 0, 0, 0.42);
   }
 }
@@ -166,12 +160,10 @@ textarea {
   color: var(--text);
 }
 
-.section-switch-button[aria-pressed="true"],
 .section-switch-button[aria-current="page"] {
   color: var(--link);
 }
 
-.section-switch-button[aria-pressed="true"]::after,
 .section-switch-button[aria-current="page"]::after {
   opacity: 1;
   transform: scaleX(1);

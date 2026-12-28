@@ -24,11 +24,6 @@ interface GitHubBlob {
   sha: string;
 }
 
-interface GitHubTree {
-  tree: Array<{ path: string; type: string; sha: string }>;
-  truncated: boolean;
-}
-
 const API_VERSION = "2022-11-28";
 
 function repoPath(env: Env): string {
@@ -96,26 +91,9 @@ export async function readDataModule<T>(env: Env, path: string, branch = env.GIT
   return file === null ? null : parseModule<T>(file.text, path);
 }
 
-async function currentCommit(env: Env, branch: string): Promise<GitHubCommit> {
-  if (/^[a-f0-9]{40}$/i.test(branch)) {
-    return githubRequest<GitHubCommit>(env, `${repoPath(env)}/git/commits/${branch}`);
-  }
-  const ref = await githubRequest<GitHubRef>(env, `${repoPath(env)}/git/ref/heads/${encodeURIComponent(branch)}`);
-  return githubRequest<GitHubCommit>(env, `${repoPath(env)}/git/commits/${ref.object.sha}`);
-}
-
 export async function branchHead(env: Env, branch = env.GITHUB_BRANCH): Promise<string> {
   const ref = await githubRequest<GitHubRef>(env, `${repoPath(env)}/git/ref/heads/${encodeURIComponent(branch)}`);
   return ref.object.sha;
-}
-
-export async function listPaths(env: Env, prefix: string, branch = env.GITHUB_BRANCH): Promise<string[]> {
-  const commit = await currentCommit(env, branch);
-  const tree = await githubRequest<GitHubTree>(env, `${repoPath(env)}/git/trees/${commit.tree.sha}?recursive=1`);
-  if (tree.truncated) throw new HttpError(502, "The GitHub tree is too large to safely update.");
-  return tree.tree
-    .filter((entry) => entry.type === "blob" && entry.path.startsWith(prefix))
-    .map((entry) => entry.path);
 }
 
 export async function commitFiles(
