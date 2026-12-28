@@ -2,7 +2,7 @@
 
 const TIME_ZONE = "Asia/Singapore";
 const byId = (id) => document.getElementById(id);
-const moduleVersion = Date.now().toString();
+const searchText = new WeakMap();
 const requestTimeout = 8000;
 const entriesByYear = new Map();
 const loadPromises = new Map();
@@ -11,6 +11,7 @@ let years = [];
 let catalogError = null;
 let dataGeneration = 0;
 let authoringSession = false;
+let lastArchive = null;
 
 const state = { year: "", query: "" };
 const authoring = {
@@ -21,6 +22,7 @@ const authoring = {
   editorForm: null,
   editorImages: [],
   originalEntry: null,
+  creation: null,
   busy: false,
   confirmDialog: null,
   confirmResolver: null,
@@ -35,13 +37,13 @@ const lightbox = {
 
 function importDataModule(path) {
   const url = new URL(path, location.href);
-  url.searchParams.set("v", moduleVersion);
+  url.searchParams.set("v", String(Date.now()));
   return import(url.href);
 }
 
 async function fetchJson(path, options = {}) {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), requestTimeout);
+  const timeout = setTimeout(() => controller.abort(), requestTimeout);
   try {
     const response = await fetch(path, { ...options, signal: controller.signal });
     const result = response.type === "opaqueredirect" ? null : await response.json();
@@ -50,14 +52,17 @@ async function fetchJson(path, options = {}) {
     if (error?.name === "AbortError") throw new Error("Cloud request timed out.");
     throw error;
   } finally {
-    window.clearTimeout(timeout);
+    clearTimeout(timeout);
   }
 }
 
 function normalizeYears(value) {
-  if (!Array.isArray(value)) throw new TypeError("Catalog years must be an array.");
-  return [...new Set(value.map(String).filter((year) => /^\d{4}$/.test(year)))]
-    .sort((left, right) => right.localeCompare(left));
+  if (!Array.isArray(value) || value.some((year) => (
+    (typeof year !== "string" && !Number.isInteger(year)) || !/^\d{4}$/.test(String(year))
+  ))) {
+    throw new TypeError("Invalid Journal catalog.");
+  }
+  return [...new Set(value.map(String))].sort((left, right) => right.localeCompare(left));
 }
 
 function validateEntries(value, year) {
@@ -68,7 +73,11 @@ function validateEntries(value, year) {
       throw new TypeError(`Journal ${year} contains an invalid or duplicate id.`);
     }
     if (typeof entry.publishedAt !== "string" || entry.publishedAt.slice(0, 4) !== year
-      || typeof entry.content !== "string" || !Array.isArray(entry.images)) {
+      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$/.test(entry.publishedAt)
+      || Number.isNaN(Date.parse(entry.publishedAt)) || typeof entry.content !== "string"
+      || !Array.isArray(entry.images) || entry.images.some((image) => (
+        !image || typeof image.src !== "string" || typeof image.alt !== "string"
+      ))) {
       throw new TypeError(`Journal ${entry.id} contains invalid data.`);
     }
     if (entry.updatedAt && Number.isNaN(Date.parse(entry.updatedAt))) {
@@ -79,31 +88,25 @@ function validateEntries(value, year) {
   return [...value].sort((left, right) => right.publishedAt.localeCompare(left.publishedAt));
 }
 
-async function loadPublicCatalog() {
+export async function loadPublicCatalog(fallback = importDataModule) {
   try {
     const { response, result } = await fetchJson("/data/journal/catalog", { cache: "no-store" });
-    if (!response.ok) throw new Error(result.error || "Journal catalog could not be loaded.");
-    return result;
-  } catch (publicError) {
-    try {
-      return (await importDataModule("journals/catalog.js")).default;
-    } catch {
-      throw publicError;
-    }
+    if (!response.ok) throw new Error("Journal catalog could not be loaded.");
+    return normalizeYears(result.years);
+  } catch {
+    return normalizeYears((await fallback("journals/catalog.js")).default.years);
   }
 }
 
-async function loadPublicYear(year) {
+export async function loadPublicYear(year, fallback = importDataModule) {
   try {
     const { response, result } = await fetchJson(`/data/journal/year/${year}`, { cache: "no-store" });
-    if (!response.ok) throw new Error(result.error || `Journal ${year} could not be loaded.`);
-    return result.entries;
-  } catch (publicError) {
-    try {
-      return (await importDataModule(`journals/${year}.js`)).default;
-    } catch {
-      throw publicError;
-    }
+    // A removed year must not reappear from an older Pages deployment.
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`Journal ${year} could not be loaded.`);
+    return validateEntries(result.entries, year);
+  } catch {
+    return validateEntries((await fallback(`journals/${year}.js`)).default, year);
   }
 }
 
@@ -111,32 +114,15 @@ function routeHash(year) {
   return `#journal${year ? `/${year}` : ""}`;
 }
 
-function requestedYear() {
-  const match = /^#journal\/(\d{4})$/.exec(location.hash);
-  return match && years.includes(match[1]) ? match[1] : years[0] || "";
+export function requestedYear(availableYears, hash) {
+  const match = /^#journal\/(\d{4})$/.exec(hash);
+  return match && availableYears.includes(match[1]) ? match[1] : availableYears[0] || "";
 }
 
 function updateRoute(year, replace = false) {
   const url = new URL(location.href);
   url.hash = routeHash(year);
   history[replace ? "replaceState" : "pushState"](null, "", url);
-}
-
-async function refreshCatalog() {
-  const generation = dataGeneration;
-  const selectedYear = state.year;
-  try {
-    const catalog = await loadPublicCatalog();
-    if (generation !== dataGeneration) return;
-    years = normalizeYears(catalog?.years);
-    catalogError = null;
-    if (!years.includes(state.year)) state.year = requestedYear();
-  } catch (error) {
-    if (generation !== dataGeneration) return;
-    if (!years.length) catalogError = error;
-  }
-  if (state.year !== selectedYear || location.hash !== routeHash(state.year)) updateRoute(state.year, true);
-  render();
 }
 
 function loadYear(year) {
@@ -146,14 +132,22 @@ function loadYear(year) {
   loadErrors.delete(year);
   const generation = dataGeneration;
   const promise = loadPublicYear(year)
-    .then((value) => {
-      if (generation !== dataGeneration) return loadYear(year);
-      const entries = validateEntries(value, year);
+    .then((entries) => {
+      if (generation !== dataGeneration) return;
+      if (entries === null) {
+        years = years.filter((candidate) => candidate !== year);
+        if (state.year === year) {
+          state.year = years[0] || "";
+          updateRoute(state.year, true);
+        }
+        render();
+        return;
+      }
       entriesByYear.set(year, entries);
       return entries;
     })
     .catch((error) => {
-      if (generation !== dataGeneration) return loadYear(year);
+      if (generation !== dataGeneration) return;
       loadErrors.set(year, error);
       throw error;
     })
@@ -164,23 +158,20 @@ function loadYear(year) {
   return promise;
 }
 
+const timeFormatter = new Intl.DateTimeFormat("en", {
+  day: "2-digit", month: "short", year: "numeric",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: TIME_ZONE,
+});
+const monthFormatter = new Intl.DateTimeFormat("en", { month: "long", year: "numeric", timeZone: "UTC" });
+
 function formatTimestamp(value) {
-  const parts = new Intl.DateTimeFormat("en", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZone: TIME_ZONE,
-  }).formatToParts(new Date(value));
+  const parts = timeFormatter.formatToParts(new Date(value));
   const part = (type) => parts.find((candidate) => candidate.type === type)?.value || "";
   return `${part("day")} ${part("month")} ${part("year")} · ${part("hour")}:${part("minute")}`;
 }
 
 function formatMonth(month) {
-  return new Intl.DateTimeFormat("en", { month: "long", year: "numeric", timeZone: "UTC" })
-    .format(new Date(`${month}-01T00:00:00Z`));
+  return monthFormatter.format(new Date(`${month}-01T00:00:00Z`));
 }
 
 function canAuthor() {
@@ -279,14 +270,11 @@ function renderMessage(message) {
 
 function renderArchive() {
   const container = byId("archive-list");
-  container.replaceChildren();
-  if (catalogError) {
+  if (catalogError || (state.year && !entriesByYear.has(state.year))) {
+    lastArchive = null;
+    container.replaceChildren();
     byId("archive-summary").textContent = "";
-    renderMessage("Journal data could not be loaded.");
-    return;
-  }
-  if (state.year && !entriesByYear.has(state.year)) {
-    byId("archive-summary").textContent = "";
+    if (catalogError) return renderMessage("Journal data could not be loaded.");
     renderMessage(loadErrors.has(state.year)
       ? `Journal ${state.year} could not be loaded.`
       : `Loading Journal ${state.year}...`);
@@ -294,11 +282,21 @@ function renderArchive() {
   }
 
   const query = state.query.trim().toLocaleLowerCase();
-  const entries = (entriesByYear.get(state.year) || []).filter((entry) => {
-    const text = [entry.content, ...entry.images.map((image) => image.alt)]
-      .filter(Boolean).join(" ").toLocaleLowerCase();
-    return !query || text.includes(query);
+  const all = entriesByYear.get(state.year) || [];
+  const entries = !query ? all : all.filter((entry) => {
+    if (!searchText.has(entry)) {
+      const text = [entry.content, ...entry.images.map((image) => image.alt)].filter(Boolean).join(" ");
+      searchText.set(entry, text.toLocaleLowerCase());
+    }
+    return searchText.get(entry).includes(query);
   });
+  // Preserve the existing nodes and focus when filtering yields the same posts.
+  const editable = canAuthor();
+  if (entries.length && lastArchive?.year === state.year && lastArchive.editable === editable
+    && lastArchive.entries.length === entries.length
+    && entries.every((entry, index) => entry === lastArchive.entries[index])) return;
+  lastArchive = { year: state.year, editable, entries };
+  container.replaceChildren();
   byId("archive-summary").textContent = `${entries.length} ${entries.length === 1 ? "post" : "posts"}${state.year ? ` in ${state.year}` : ""}`;
   if (!entries.length) {
     renderMessage(query ? "No journal entries match this search." : "No journal entries have been published yet.");
@@ -344,14 +342,18 @@ function render() {
 }
 
 function selectYear(year) {
-  if (!years.includes(year) || year === state.year) return;
+  if (!years.includes(year)) return;
+  if (year === state.year && !loadErrors.has(year)) return;
+  loadErrors.delete(year);
+  if (year !== state.year) updateRoute(year);
   state.year = year;
-  updateRoute(year);
   render();
 }
 
 function applyRoute() {
-  const year = requestedYear();
+  if (location.hash === "#archive" || catalogError) return;
+  const year = requestedYear(years, location.hash);
+  loadErrors.delete(year);
   state.year = year;
   if (location.hash !== routeHash(year)) updateRoute(year, true);
   render();
@@ -393,25 +395,32 @@ function setEditorMessage(message, kind = "status") {
 }
 
 async function editorRequest(action, payload) {
-  const response = await fetch(`/api/journal/${action}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  let result;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 90_000);
   try {
-    result = await response.json();
-  } catch {
-    throw new Error("Cloud authoring returned an invalid response.");
+    const response = await fetch(`/api/journal/${action}`, {
+      signal: controller.signal,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "The cloud authoring request failed.");
+    return result;
+  } catch (error) {
+    if (error instanceof TypeError || error instanceof SyntaxError || error.name === "AbortError") {
+      throw new Error("Could not confirm the change. Check the published entries before retrying.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
-  if (!response.ok) throw new Error(result.error || "The cloud authoring request failed.");
-  return result;
 }
 
 function operationFeedback(result, message) {
   const sync = result?.sync;
   if (!sync?.enabled) return message;
-  if (sync.state === "synced") return `${message} ${sync.message}`;
+  if (sync.state === "synced") return `${message} ${sync.message || ""}`.trim();
   if (sync.state === "unchanged") return `${message} No remote update was needed.`;
   return `${message} ${sync.message || ""}`.trim();
 }
@@ -422,6 +431,7 @@ function resetEditor() {
   }
   authoring.editorImages = [];
   authoring.originalEntry = null;
+  authoring.creation = null;
   authoring.editorForm.reset();
   authoring.editorDialog.querySelector(".editor-image-list").replaceChildren();
   setEditorMessage("");
@@ -460,8 +470,23 @@ function openEditEditor(id) {
   authoring.editorForm.elements.content.focus();
 }
 
-function closeEditor() {
+export function hasUnsavedChanges(original, content, images) {
+  const initial = original?.images || [];
+  return content !== (original?.content || "").replaceAll("\r\n", "\n")
+    || images.length !== initial.length
+    || images.some((image, index) => image.kind === "new"
+      || image.src !== initial[index].src || image.alt !== initial[index].alt);
+}
+
+function requestEditorClose() {
   if (authoring.busy) return;
+  const changed = hasUnsavedChanges(
+    authoring.originalEntry, authoring.editorForm.elements.content.value, authoring.editorImages,
+  );
+  if (!changed || window.confirm("Discard unsaved changes?")) closeEditor();
+}
+
+function closeEditor() {
   if (authoring.editorDialog.open) authoring.editorDialog.close();
   resetEditor();
 }
@@ -577,20 +602,36 @@ function encodeImageFile(image) {
   });
 }
 
-function applyJournalData(year, entries, nextYears, pushHistory = false) {
+export function selectedAfterWrite(availableYears, current, target, selectTarget) {
+  if (selectTarget && availableYears.includes(target)) return target;
+  return availableYears.includes(current) ? current : availableYears[0] || "";
+}
+
+function applyJournalData(year, result, selectTarget = false) {
+  if (String(result.year) !== year) throw new Error("Unexpected Journal year.");
+  const entries = validateEntries(result.entries, year);
+  const nextYears = normalizeYears(result.years);
+  if (nextYears.includes(year) !== Boolean(entries.length)) throw new Error("Inconsistent Journal catalog.");
   dataGeneration += 1;
   loadPromises.clear();
-  years = normalizeYears(nextYears);
+  years = nextYears;
+  for (const cached of entriesByYear.keys()) {
+    if (!years.includes(cached)) entriesByYear.delete(cached);
+  }
   catalogError = null;
   loadErrors.delete(year);
-  if (entries.length) {
-    entriesByYear.set(year, [...entries].sort((left, right) => right.publishedAt.localeCompare(left.publishedAt)));
-  } else {
-    entriesByYear.delete(year);
-  }
-  state.year = entries.length ? year : years[0] || "";
-  if (location.hash !== routeHash(state.year)) updateRoute(state.year, !pushHistory);
+  if (entries.length) entriesByYear.set(year, entries);
+  state.year = selectedAfterWrite(years, state.year, year, selectTarget);
+  if (location.hash !== routeHash(state.year)) updateRoute(state.year, !selectTarget);
   render();
+}
+
+export function creationIdentity(editor) {
+  if (!editor.creation) {
+    const publishedAt = singaporeTimestamp();
+    editor.creation = { publishedAt, id: createJournalId(publishedAt) };
+  }
+  return editor.creation;
 }
 
 async function saveEditor(event) {
@@ -606,9 +647,8 @@ async function saveEditor(event) {
   let completed = false;
   try {
     const original = authoring.originalEntry;
-    const publishedAt = original?.publishedAt || singaporeTimestamp();
-    const year = publishedAt.slice(0, 4);
-    const id = original?.id || createJournalId(publishedAt);
+    const selected = state.year;
+    const { publishedAt, id } = original || creationIdentity(authoring);
     const imageSpecs = authoring.editorImages.map((image) => image.kind === "existing"
       ? { kind: "existing", src: image.src, alt: image.alt.trim() }
       : { kind: "new", key: image.key, alt: image.alt.trim() });
@@ -622,9 +662,7 @@ async function saveEditor(event) {
       images: imageSpecs,
       uploads,
     });
-    const resultYear = String(result.year || "");
-    const nextEntries = validateEntries(result.entries, resultYear);
-    applyJournalData(resultYear, nextEntries, result.years, result.status === "created");
+    applyJournalData(publishedAt.slice(0, 4), result, !original && state.year === selected);
     setAuthoringStatus(operationFeedback(
       result,
       result.status === "unchanged"
@@ -641,15 +679,15 @@ async function saveEditor(event) {
 }
 
 async function deleteJournal(id) {
-  const currentEntries = entriesByYear.get(state.year) || [];
+  const year = state.year;
+  const currentEntries = entriesByYear.get(year) || [];
   const entry = currentEntries.find((candidate) => candidate.id === id);
   if (!entry || !(await confirmDeletion())) return;
   setAuthoringBusy(true);
   setAuthoringStatus("Deleting Journal...");
   try {
-    const result = await editorRequest("delete", { year: state.year, id, baseEntry: entry });
-    const nextEntries = result.entries.length ? validateEntries(result.entries, state.year) : [];
-    applyJournalData(state.year, nextEntries, result.years);
+    const result = await editorRequest("delete", { year, id, baseEntry: entry });
+    applyJournalData(year, result);
     setAuthoringStatus(operationFeedback(result, "Journal deleted."));
   } catch (error) {
     setAuthoringStatus(error.message || "The Journal could not be deleted.", "error");
@@ -700,10 +738,10 @@ async function setupCloudAuthoring() {
   authoring.editorForm.elements.images.addEventListener("change", addEditorImages);
   authoring.editorDialog.addEventListener("cancel", (event) => {
     event.preventDefault();
-    if (!authoring.busy) closeEditor();
+    requestEditorClose();
   });
   for (const button of authoring.editorDialog.querySelectorAll('[data-editor-action="close"]')) {
-    button.addEventListener("click", closeEditor);
+    button.addEventListener("click", requestEditorClose);
   }
 
   const imageList = authoring.editorDialog.querySelector(".editor-image-list");
@@ -768,17 +806,22 @@ function setupLightbox() {
 }
 
 async function initialize() {
+  renderMessage("Loading Journal...");
   try {
-    const catalog = (await importDataModule("journals/catalog.js")).default;
-    years = normalizeYears(catalog?.years);
+    years = await loadPublicCatalog();
+    state.year = requestedYear(years, location.hash);
+    if (location.hash !== routeHash(state.year)) updateRoute(state.year, true);
   } catch (error) {
     catalogError = error;
   }
-  state.year = requestedYear();
-  if (location.hash !== routeHash(state.year)) updateRoute(state.year, true);
+  state.query = byId("search-input").value;
   byId("footer-text").textContent = `© ${new Date().getFullYear()} Xayah Hina. All rights reserved.`;
   setupLightbox();
 
+  document.querySelector(".skip-link").addEventListener("click", (event) => {
+    event.preventDefault();
+    byId("search-input").focus();
+  });
   byId("year-filter").addEventListener("click", (event) => {
     const button = event.target.closest("[data-year]");
     if (button) selectYear(button.dataset.year);
@@ -812,11 +855,10 @@ async function initialize() {
   window.addEventListener("hashchange", scheduleRoute);
 
   render();
-  void refreshCatalog();
   void setupCloudAuthoring();
 }
 
-initialize().catch((error) => {
+if (typeof document !== "undefined") initialize().catch((error) => {
   console.error("Journal initialization failed.", error);
   const message = document.createElement("p");
   message.className = "empty-state";
