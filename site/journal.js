@@ -88,17 +88,17 @@ function validateEntries(value, year) {
   return [...value].sort((left, right) => right.publishedAt.localeCompare(left.publishedAt));
 }
 
-export async function loadPublicCatalog(fallback = importDataModule) {
+async function loadPublicCatalog() {
   try {
     const { response, result } = await fetchJson("/data/journal/catalog", { cache: "no-store" });
     if (!response.ok) throw new Error("Journal catalog could not be loaded.");
     return normalizeYears(result.years);
   } catch {
-    return normalizeYears((await fallback("journals/catalog.js")).default.years);
+    return normalizeYears((await importDataModule("journals/catalog.js")).default.years);
   }
 }
 
-export async function loadPublicYear(year, fallback = importDataModule) {
+async function loadPublicYear(year) {
   try {
     const { response, result } = await fetchJson(`/data/journal/year/${year}`, { cache: "no-store" });
     // A removed year must not reappear from an older Pages deployment.
@@ -106,7 +106,7 @@ export async function loadPublicYear(year, fallback = importDataModule) {
     if (!response.ok) throw new Error(`Journal ${year} could not be loaded.`);
     return validateEntries(result.entries, year);
   } catch {
-    return validateEntries((await fallback(`journals/${year}.js`)).default, year);
+    return validateEntries((await importDataModule(`journals/${year}.js`)).default, year);
   }
 }
 
@@ -114,7 +114,7 @@ function routeHash(year) {
   return `#journal${year ? `/${year}` : ""}`;
 }
 
-export function requestedYear(availableYears, hash) {
+function requestedYear(availableYears, hash) {
   const match = /^#journal\/(\d{4})$/.exec(hash);
   return match && availableYears.includes(match[1]) ? match[1] : availableYears[0] || "";
 }
@@ -470,7 +470,7 @@ function openEditEditor(id) {
   authoring.editorForm.elements.content.focus();
 }
 
-export function hasUnsavedChanges(original, content, images) {
+function hasUnsavedChanges(original, content, images) {
   const initial = original?.images || [];
   return content !== (original?.content || "").replaceAll("\r\n", "\n")
     || images.length !== initial.length
@@ -602,7 +602,7 @@ function encodeImageFile(image) {
   });
 }
 
-export function selectedAfterWrite(availableYears, current, target, selectTarget) {
+function selectedAfterWrite(availableYears, current, target, selectTarget) {
   if (selectTarget && availableYears.includes(target)) return target;
   return availableYears.includes(current) ? current : availableYears[0] || "";
 }
@@ -626,7 +626,7 @@ function applyJournalData(year, result, selectTarget = false) {
   render();
 }
 
-export function creationIdentity(editor) {
+function creationIdentity(editor) {
   if (!editor.creation) {
     const publishedAt = singaporeTimestamp();
     editor.creation = { publishedAt, id: createJournalId(publishedAt) };
@@ -858,7 +858,7 @@ async function initialize() {
   void setupCloudAuthoring();
 }
 
-if (typeof document !== "undefined") initialize().catch((error) => {
+initialize().catch((error) => {
   console.error("Journal initialization failed.", error);
   const message = document.createElement("p");
   message.className = "empty-state";
