@@ -1,5 +1,5 @@
-import type { Env, FileChange } from "./types";
-import { decodeUtf8Base64, encodeBase64, HttpError, parseModule } from "./utils";
+import type { Env, FileChange } from "./types.ts";
+import { decodeUtf8Base64, encodeBase64, HttpError, parseModule } from "./utils.ts";
 
 interface GitHubRef {
   object: { sha: string };
@@ -57,29 +57,25 @@ async function githubRequest<T>(env: Env, path: string, init: RequestInit = {}, 
       const value = await response.json() as { message?: string };
       detail = value.message || "";
     } catch {
-      detail = await response.text();
+      // Keep the HTTP status when GitHub sends a non-JSON error.
     }
     const status = response.status === 409 || response.status === 422 ? 409 : (response.status === 401 || response.status === 403 ? 503 : 502);
     throw new HttpError(status, detail ? `GitHub: ${detail}` : `GitHub request failed (${response.status}).`);
   }
+  if (response.status === 404) return null as T;
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
-export async function readTextFile(env: Env, path: string, branch = env.GITHUB_BRANCH, required = true): Promise<string | null> {
+export async function readFileVersion(env: Env, path: string, branch = env.GITHUB_BRANCH, required = true): Promise<{ sha: string; text: string } | null> {
   const url = `${repoPath(env)}/contents/${encodedFilePath(path)}?ref=${encodeURIComponent(branch)}`;
-  let response: GitHubContent;
-  try {
-    response = await githubRequest<GitHubContent>(env, url);
-  } catch (error) {
-    if (!required && error instanceof HttpError && /Not Found/i.test(error.message)) return null;
-    throw error;
-  }
-  if (response.type !== "file") {
+  const response = await githubRequest<GitHubContent | null>(env, url, {}, required ? [200] : [200, 404]);
+  if (!response) return null;
+  if (response.type !== "file" || !response.sha) {
     throw new HttpError(502, `GitHub did not return file content for ${path}.`);
   }
   if (response.encoding === "base64" && typeof response.content === "string") {
-    return decodeUtf8Base64(response.content);
+    return { sha: response.sha, text: decodeUtf8Base64(response.content) };
   }
 
   // The Contents API intentionally omits inline content for files larger than
@@ -90,14 +86,14 @@ export async function readTextFile(env: Env, path: string, branch = env.GITHUB_B
     if (blob.sha !== response.sha || blob.encoding !== "base64" || typeof blob.content !== "string") {
       throw new HttpError(502, `GitHub did not return blob content for ${path}.`);
     }
-    return decodeUtf8Base64(blob.content);
+    return { sha: response.sha, text: decodeUtf8Base64(blob.content) };
   }
   throw new HttpError(502, `GitHub did not return file content for ${path}.`);
 }
 
 export async function readDataModule<T>(env: Env, path: string, branch = env.GITHUB_BRANCH, required = true): Promise<T | null> {
-  const source = await readTextFile(env, path, branch, required);
-  return source === null ? null : parseModule<T>(source, path);
+  const file = await readFileVersion(env, path, branch, required);
+  return file === null ? null : parseModule<T>(file.text, path);
 }
 
 async function currentCommit(env: Env, branch: string): Promise<GitHubCommit> {
@@ -128,6 +124,7 @@ export async function commitFiles(
   changes: FileChange[],
   branch = env.GITHUB_BRANCH,
   expectedHead = "",
+  beforeRefUpdate?: () => void,
 ): Promise<string> {
   if (changes.length === 0) throw new HttpError(400, "No GitHub changes were requested.");
   const paths = new Set<string>();
@@ -159,15 +156,13 @@ export async function commitFiles(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ base_tree: parent.tree.sha, tree: treeEntries }),
   }, [201]);
-  return commitTree(env, message, tree.sha, parent.sha, branch);
-}
 
-async function commitTree(env: Env, message: string, tree: string, parent: string, branch: string): Promise<string> {
   const commit = await githubRequest<{ sha: string }>(env, `${repoPath(env)}/git/commits`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, tree, parents: [parent] }),
+    body: JSON.stringify({ message, tree: tree.sha, parents: [parent.sha] }),
   }, [201]);
+  beforeRefUpdate?.();
   try {
     await githubRequest(env, `${repoPath(env)}/git/refs/heads/${encodeURIComponent(branch)}`, {
       method: "PATCH",

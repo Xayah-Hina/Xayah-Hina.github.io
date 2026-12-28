@@ -1,6 +1,6 @@
-import { branchHead, commitFiles, readTextFile } from "./github";
-import type { Env, FileChange } from "./types";
-import { asRecord, HttpError, randomHex, requiredString, singaporeTimestamp } from "./utils";
+import { branchHead, commitFiles, readFileVersion } from "./github.ts";
+import type { Env, FileChange } from "./types.ts";
+import { asRecord, HttpError, randomHex, requiredString, singaporeTimestamp } from "./utils.ts";
 
 interface DictionaryEntry {
   entryId: string;
@@ -35,6 +35,8 @@ interface DictionaryDraft {
   entry: DictionaryEntry;
   path: string;
   personal: PersonalEntry;
+  // Null means the file was absent. Legacy drafts have no known baseline.
+  basePublishedSha?: string | null;
   savedAt: string;
   syncedAt?: string;
 }
@@ -179,17 +181,17 @@ async function readPublishedPersonal(
   env: Env,
   entry: DictionaryEntry,
   ref = env.DICTIONARY_GITHUB_BRANCH,
-): Promise<PersonalEntry> {
+): Promise<{ personal: PersonalEntry; sha: string | null }> {
   const githubEnv = dictionaryGithubEnv(env);
-  const source = await readTextFile(githubEnv, personalPath(entry), ref, false);
-  if (source === null) return emptyPersonal(entry.entryId);
+  const file = await readFileVersion(githubEnv, personalPath(entry), ref, false);
+  if (file === null) return { personal: emptyPersonal(entry.entryId), sha: null };
   let value: unknown;
   try {
-    value = JSON.parse(source);
+    value = JSON.parse(file.text);
   } catch {
     throw new HttpError(500, `Published Personal Knowledge for ${entry.word} is invalid.`);
   }
-  return validateStoredPersonal(value, entry.entryId);
+  return { personal: validateStoredPersonal(value, entry.entryId), sha: file.sha };
 }
 
 async function readDraftObject(env: Env, key: string): Promise<DictionaryDraftVersion | null> {
@@ -212,6 +214,8 @@ async function readDraftObject(env: Env, key: string): Promise<DictionaryDraftVe
   if (
     record.schemaVersion !== 1
     || entry.shard < 0
+    || (record.basePublishedSha !== undefined && record.basePublishedSha !== null
+      && typeof record.basePublishedSha !== "string")
     || record.path !== personalPath(entry)
     || key !== draftKey(entry.entryId)
   ) {
@@ -225,6 +229,7 @@ async function readDraftObject(env: Env, key: string): Promise<DictionaryDraftVe
       entry,
       path: personalPath(entry),
       personal: validateStoredPersonal(record.personal, entry.entryId),
+      basePublishedSha: record.basePublishedSha,
       savedAt: storedText(record.savedAt, "draft savedAt", false),
       syncedAt: record.syncedAt === undefined
         ? undefined
@@ -399,7 +404,7 @@ export async function openDictionary(env: Env, payload: Record<string, unknown>)
     dictionaryStatus(env),
   ]);
   const draft = storedDraft && isPendingDraft(storedDraft.draft) ? storedDraft.draft : null;
-  const personal = draft?.personal || published;
+  const personal = draft?.personal || published.personal;
   return {
     entryId: entry.entryId,
     word: entry.word,
@@ -418,7 +423,7 @@ export async function openDictionary(env: Env, payload: Record<string, unknown>)
 
 export async function saveDictionary(env: Env, payload: Record<string, unknown>) {
   const entry = await resolveEntry(env, payload);
-  const [published, storedDraft] = await Promise.all([
+  const [{ personal: published, sha }, storedDraft] = await Promise.all([
     readPublishedPersonal(env, entry),
     readDraft(env, entry),
   ]);
@@ -438,6 +443,7 @@ export async function saveDictionary(env: Env, payload: Record<string, unknown>)
     if (!storedDraft || !(await putDraftConditional(env, syncedDraft({
       ...storedDraft.draft,
       personal: published,
+      basePublishedSha: sha,
       savedAt: singaporeTimestamp(),
     }), storedDraft.etag))) {
       throw new HttpError(409, "This Dictionary entry changed in another tab. Reload it before saving.");
@@ -457,6 +463,9 @@ export async function saveDictionary(env: Env, payload: Record<string, unknown>)
       entry,
       path: personalPath(entry),
       personal: normalized,
+      basePublishedSha: existingDraft && !samePersonalContent(existingDraft.personal, published)
+        ? existingDraft.basePublishedSha
+        : sha,
       savedAt: singaporeTimestamp(),
     };
     if (!(await putDraftConditional(env, draft, storedDraft?.etag || null))) {
@@ -488,9 +497,15 @@ async function finalizePublishedDraft(env: Env, version: DictionaryDraftVersion)
     const current = await readDraftObject(env, version.key);
     if (!current) return;
     const published = await readPublishedPersonal(env, current.draft.entry);
-    const matchesPublished = samePersonalContent(current.draft.personal, published);
-    if (matchesPublished !== isPendingDraft(current.draft)) return;
-    const reconciled = matchesPublished ? syncedDraft(current.draft) : pendingDraft(current.draft);
+    const matchesPublished = samePersonalContent(current.draft.personal, published.personal);
+    if (!matchesPublished && !samePersonalContent(version.draft.personal, published.personal)) return;
+    // A concurrent edit can advance its base only to the version we just
+    // published. Never adopt an unrelated third-party change as its baseline.
+    if (matchesPublished && !isPendingDraft(current.draft)) return;
+    if (!matchesPublished && isPendingDraft(current.draft)
+      && current.draft.basePublishedSha !== version.draft.basePublishedSha) return;
+    const next = { ...current.draft, basePublishedSha: published.sha };
+    const reconciled = matchesPublished ? syncedDraft(next) : pendingDraft(next);
     if (await putDraftConditional(env, reconciled, current.etag)) return;
   }
 }
@@ -510,13 +525,13 @@ export async function publishDictionary(env: Env, _payload: Record<string, unkno
   const expectedHead = await branchHead(githubEnv, githubEnv.GITHUB_BRANCH);
   for (const { draft } of storedDrafts) {
     const path = personalPath(draft.entry);
-    const source = await readTextFile(githubEnv, path, expectedHead, false);
-    if (!hasPersonalContent(draft.personal)) {
-      if (source !== null) changes.push({ path, content: null });
-      continue;
+    const published = await readPublishedPersonal(env, draft.entry, expectedHead);
+    if (samePersonalContent(draft.personal, published.personal)) continue;
+    if (draft.basePublishedSha === undefined || draft.basePublishedSha !== published.sha) {
+      throw new HttpError(409, `Review the draft for ${draft.entry.word} against GitHub before publishing. Its original version is missing or changed.`);
     }
-    const content = `${JSON.stringify(draft.personal, null, 2)}\n`;
-    if (source !== content) changes.push({ path, content });
+    const content = hasPersonalContent(draft.personal) ? `${JSON.stringify(draft.personal, null, 2)}\n` : null;
+    if (content !== null || published.sha !== null) changes.push({ path, content });
   }
 
   let commitSha: string | null = null;

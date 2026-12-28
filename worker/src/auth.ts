@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
-import type { Env } from "./types";
-import { HttpError } from "./utils";
+import type { Env } from "./types.ts";
+import { HttpError } from "./utils.ts";
 
 const keySets = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 

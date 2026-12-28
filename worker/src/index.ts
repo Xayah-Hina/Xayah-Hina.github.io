@@ -1,14 +1,14 @@
-import { verifyAccess } from "./auth";
-import { dictionaryStatus, openDictionary, publishDictionary, saveDictionary } from "./dictionary";
+import { verifyAccess } from "./auth.ts";
+import { dictionaryStatus, openDictionary, publishDictionary, saveDictionary } from "./dictionary.ts";
 import {
   deleteJournal,
   journalCatalogData,
   journalYearData,
   journalYears,
   saveJournal,
-} from "./journal";
-import type { Env } from "./types";
-import { HttpError, jsonResponse, readJsonObject } from "./utils";
+} from "./journal.ts";
+import type { Env } from "./types.ts";
+import { HttpError, jsonResponse, readJsonObject } from "./utils.ts";
 
 type ApiScope = "main" | "dictionary";
 

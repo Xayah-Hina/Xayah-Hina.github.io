@@ -1,5 +1,5 @@
-import { branchHead, commitFiles, readDataModule } from "./github";
-import type { Env, FileChange, JournalEntry, JournalImage, SyncStatus } from "./types";
+import { branchHead, commitFiles, readDataModule } from "./github.ts";
+import type { Env, FileChange, JournalEntry, JournalImage, SyncStatus } from "./types.ts";
 import {
   asRecord,
   decodeBase64,
@@ -9,9 +9,10 @@ import {
   randomHex,
   requiredString,
   singaporeTimestamp,
-} from "./utils";
+} from "./utils.ts";
 
 const JOURNAL_ID = /^(\d{8}-\d{6})-[a-f0-9]{4}$/;
+const MAX_CLOCK_LEAD_MS = 5 * 60 * 1000;
 const SINGAPORE_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\+08:00$/;
 const ALLOWED_TYPES: Record<string, string[]> = {
   "image/jpeg": ["jpg", "jpeg"],
@@ -94,7 +95,10 @@ function validateJournalEntry(value: unknown, year: string): JournalEntry {
   if (!Array.isArray(record.images)) throw new HttpError(502, `Journal ${id} contains invalid images.`);
   const result: JournalEntry = { id, publishedAt, content, images: record.images.map(validateImage) };
   if (!content && result.images.length === 0) throw new HttpError(502, `Journal ${id} is empty.`);
-  if (record.updatedAt !== undefined) result.updatedAt = validatePublishedAt(record.updatedAt);
+  if (record.updatedAt !== undefined) {
+    result.updatedAt = validatePublishedAt(record.updatedAt);
+    if (result.updatedAt < publishedAt) throw new HttpError(502, "A Journal update predates publication.");
+  }
   return result;
 }
 
@@ -190,6 +194,29 @@ async function deleteUploadedObjects(env: Env, keys: string[]): Promise<void> {
   if (keys.length) await env.CONTENT.delete(keys);
 }
 
+// An upload key is local to the editor. Compare the immutable object itself on
+// a retry, before uploading anything or reporting another entry as a success.
+async function matchesUpload(env: Env, image: JournalImage, upload: Upload, id: string): Promise<boolean> {
+  const prefix = "/journals/" + id.slice(0, 4) + "/" + id + "-";
+  if (!image.src.startsWith(env.MEDIA_ORIGIN + prefix)) return false;
+  const stored = await env.CONTENT.get("published" + image.src.slice(env.MEDIA_ORIGIN.length));
+  if (!stored) return false;
+  const reader = stored.body.getReader();
+  let offset = 0;
+  try {
+    if (stored.size !== upload.bytes.length || stored.httpMetadata?.contentType !== upload.type) return false;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return offset === upload.bytes.length;
+      for (const byte of value) {
+        if (byte !== upload.bytes[offset++]) return false;
+      }
+    }
+  } finally {
+    await reader.cancel();
+  }
+}
+
 export async function saveJournal(env: Env, payload: Record<string, unknown>) {
   const mode = payload.mode;
   if (mode !== "create" && mode !== "edit") throw new HttpError(400, "Journal save mode is invalid.");
@@ -209,16 +236,18 @@ export async function saveJournal(env: Env, payload: Record<string, unknown>) {
   const years = await journalYears(snapshotEnv);
   const previous = await journalEntries(snapshotEnv, year, years.includes(year));
   const original = previous.find((entry) => entry.id === id) || null;
-  if (mode === "create" && original) throw new HttpError(409, "Journal id already exists.");
+  if (mode === "create" && !original && Date.parse(publishedAt) > Date.now() + MAX_CLOCK_LEAD_MS) {
+    throw new HttpError(400, "Publication time is too far in the future. Check your device clock.");
+  }
   if (mode === "edit" && !original) throw new HttpError(404, "The Journal entry is no longer available.");
-  if (original) assertJournalBaseline(payload.baseEntry, original, year);
+  if (original && mode === "edit") assertJournalBaseline(payload.baseEntry, original, year);
   if (original && original.publishedAt !== publishedAt) {
     throw new HttpError(400, "The Journal publication time cannot be changed.");
   }
 
   if (!Array.isArray(payload.images)) throw new HttpError(400, "Journal images are invalid.");
   const uploads = parseUploads(payload.uploads);
-  const originals = new Map((original?.images || []).map((image) => [image.src, image]));
+  const originals = new Set(mode === "edit" ? original?.images.map((image) => image.src) : []);
   const usedUploads = new Set<string>();
   const images: JournalImage[] = [];
   const newKeys: string[] = [];
@@ -232,7 +261,7 @@ export async function saveJournal(env: Env, payload: Record<string, unknown>) {
         throw new HttpError(400, "A Journal image descriptor is invalid.");
       }
       const src = requiredString(spec.src, "Existing image source", 2000);
-      if (!originals.has(src)) throw new HttpError(400, "An existing image is not part of this Journal entry.");
+      if (!originals.delete(src)) throw new HttpError(400, "An existing image is missing or duplicated.");
       images.push({ src, alt });
       continue;
     }
@@ -253,6 +282,45 @@ export async function saveJournal(env: Env, payload: Record<string, unknown>) {
   if (usedUploads.size !== uploads.size) throw new HttpError(400, "The request contains an unused image upload.");
   if (!content && images.length === 0) throw new HttpError(400, "Add content or at least one image.");
 
+  if (mode === "create" && original) {
+    const conflict = new HttpError(409, "This Journal ID already exists with different content. Check the published entry.");
+    if (original.content !== content || original.images.length !== images.length) throw conflict;
+    for (const [index, image] of original.images.entries()) {
+      if (image.alt !== images[index].alt || !(await matchesUpload(env, image, pendingUploads[index].upload, id))) {
+        throw conflict;
+      }
+    }
+    if (await branchHead(env) !== expectedHead) {
+      throw new HttpError(409, "The Journal changed while verifying the earlier publication. Check the published entry.");
+    }
+    return { year, years, entries: previous, status: "created", sync: sync(env, "synced", "Confirmed the earlier save on GitHub.") };
+  }
+
+  const candidate: JournalEntry = { id, publishedAt, content, images };
+  if (original && JSON.stringify(withoutUpdatedAt(original)) === JSON.stringify(candidate)) {
+    if (await branchHead(env) !== expectedHead) {
+      throw new HttpError(409, "The Journal changed while this edit was open. Reload and try again.");
+    }
+    return {
+      year,
+      years,
+      entries: previous,
+      status: "unchanged",
+      sync: sync(env, "unchanged", "No remote update was needed."),
+    };
+  }
+  if (original) {
+    // All validated timestamps share the same fixed offset and precision.
+    candidate.updatedAt = [singaporeTimestamp(), publishedAt, original.updatedAt || ""].sort().at(-1);
+  }
+  const entries = [...previous.filter((entry) => entry.id !== id), candidate]
+    .sort((left, right) => right.publishedAt.localeCompare(left.publishedAt));
+  const nextYears = normalizeYears([...years, year]);
+  const changes: FileChange[] = [
+    { path: `journals/${year}.js`, content: moduleSource(entries) },
+    { path: "journals/catalog.js", content: moduleSource({ years: nextYears.map(Number) }) },
+  ];
+  let refUpdateStarted = false;
   try {
     for (const { objectKey, upload } of pendingUploads) {
       const created = await env.CONTENT.put(objectKey, upload.bytes, {
@@ -262,40 +330,21 @@ export async function saveJournal(env: Env, payload: Record<string, unknown>) {
       if (!created) throw new HttpError(409, "A Journal image key collision occurred. Try saving again.");
       newKeys.push(objectKey);
     }
+    await commitFiles(
+      env,
+      `${original ? "Journal: update" : "Journal: publish"} ${id}`,
+      changes,
+      env.GITHUB_BRANCH,
+      expectedHead,
+      () => { refUpdateStarted = true; },
+    );
   } catch (error) {
-    await deleteUploadedObjects(env, newKeys);
+    // A lost PATCH response can mean GitHub already references the objects.
+    if (!refUpdateStarted || (error instanceof HttpError && error.status === 409)) {
+      await deleteUploadedObjects(env, newKeys);
+    }
     throw error;
   }
-
-  const candidate: JournalEntry = { id, publishedAt, content, images };
-  if (original && JSON.stringify(withoutUpdatedAt(original)) === JSON.stringify(candidate)) {
-    if (await branchHead(env) !== expectedHead) {
-      throw new HttpError(409, "The Journal changed while this edit was open. Reload and try again.");
-    }
-    await deleteUploadedObjects(env, newKeys);
-    return {
-      year,
-      years,
-      entries: previous,
-      status: "unchanged",
-      sync: sync(env, "unchanged", "No remote update was needed."),
-    };
-  }
-  if (original) candidate.updatedAt = singaporeTimestamp();
-  const entries = [...previous.filter((entry) => entry.id !== id), candidate]
-    .sort((left, right) => right.publishedAt.localeCompare(left.publishedAt));
-  const nextYears = normalizeYears([...years, year]);
-  const changes: FileChange[] = [
-    { path: `journals/${year}.js`, content: moduleSource(entries) },
-    { path: "journals/catalog.js", content: moduleSource({ years: nextYears.map(Number) }) },
-  ];
-  await commitFiles(
-    env,
-    `${original ? "Journal: update" : "Journal: publish"} ${id}`,
-    changes,
-    env.GITHUB_BRANCH,
-    expectedHead,
-  );
   return {
     year,
     years: nextYears,
