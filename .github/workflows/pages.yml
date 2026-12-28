@@ -30,6 +30,9 @@ jobs:
       - name: Install site dependencies
         run: npm ci
 
+      - name: Test Journal behavior
+        run: npm test
+
       - name: Build allowlisted site
         run: npm run build
 
@@ -84,6 +87,10 @@ jobs:
       - name: Type-check worker
         working-directory: worker
         run: npm run check
+
+      - name: Test authoring and publication
+        working-directory: worker
+        run: npm test
 
       - name: Audit worker dependencies
         working-directory: worker
